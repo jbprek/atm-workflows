@@ -29,7 +29,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -64,7 +64,7 @@ jobs:
         run: docker build -t "ghcr.io/${GITHUB_REPOSITORY,,}:ci" "${{ github.event.repository.name }}"
       - name: The system
         run: docker compose -f "${{ inputs.system-repository }}/docker-compose.yml" up --wait
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version-file: ${{ github.event.repository.name }}/.nvmrc
           cache: npm
