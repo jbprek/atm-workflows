@@ -54,12 +54,12 @@ jobs:
       # Testcontainers uses the runner's Docker
       - run: ./mvnw -B -ntp verify -Drevision="${{ steps.version.outputs.version }}"
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-reports
           path: target/surefire-reports/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: jar
           path: target/${{ github.event.repository.name }}.jar
