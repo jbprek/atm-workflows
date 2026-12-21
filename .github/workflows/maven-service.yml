@@ -1,0 +1,152 @@
+# Build, test and publish a Maven module whose jar is target/<repository>.jar.
+#   pull request:   ./mvnw verify
+#   push to main:   + image ghcr.io/<owner>/<repository>:main and :sha-<short>, then tells the system test
+#   tag v1.2.3:     + image :1.2.3 and :latest, a GitHub Release with the jar, the Maven package if asked
+name: Maven service
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Build and push the Dockerfile's image to GHCR
+        type: boolean
+        default: true
+      publish-package:
+        description: On tags, deploy the jar to GitHub Packages (Maven), as distributionManagement says
+        type: boolean
+        default: false
+      java-version:
+        type: string
+        default: '25'
+      system-repository:
+        description: Repository whose system test runs after an image is published
+        type: string
+        default: atm-system
+    secrets:
+      dispatch-token:
+        description: Token allowed to send repository_dispatch to the system repository; without it, the step is skipped
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        name: Version from the tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-SNAPSHOT" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+      # Testcontainers uses the runner's Docker
+      - run: ./mvnw -B -ntp verify -Drevision="${{ steps.version.outputs.version }}"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: target/${{ github.event.repository.name }}.jar
+          if-no-files-found: error
+
+  image:
+    needs: build
+    if: inputs.image && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: jar
+          path: target
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=sha
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: jar
+          path: target
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" "target/${{ github.event.repository.name }}.jar" --verify-tag --generate-notes
+      - if: inputs.publish-package
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+          server-id: github
+      - if: inputs.publish-package
+        name: Maven package
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./mvnw -B -ntp deploy -DskipTests -Drevision="${{ needs.build.outputs.version }}"
+
+  dispatch:
+    needs: [build, image]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Tell the system test
+        env:
+          GH_TOKEN: ${{ secrets.dispatch-token }}
+          TARGET: ${{ github.repository_owner }}/${{ inputs.system-repository }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::No dispatch token: the nightly system test will use this image"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$VERSION"; else tag="sha-${GITHUB_SHA::7}"; fi
+          gh api "repos/$TARGET/dispatches" -f event_type=image-published \
+            -f "client_payload[repository]=$REPOSITORY" -f "client_payload[tag]=$tag"

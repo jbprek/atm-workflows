@@ -1,0 +1,160 @@
+# Build, test and publish the web app (an npm project with a multi-stage Dockerfile).
+#   always:         npm ci, npm test, npm run build, and the browser tests against the system, with this commit's image
+#   push to main:   + image ghcr.io/<owner>/<repository>:main and :sha-<short>, then tells the system test
+#   tag v1.2.3:     + image :1.2.3 and :latest, and a GitHub Release
+# The system comes from <owner>/<system-repository>'s docker-compose.yml, with the services' images from GHCR. This
+# repository needs read access to those packages (package settings, "Manage Actions access").
+name: Web app
+
+on:
+  workflow_call:
+    inputs:
+      system-repository:
+        type: string
+        default: atm-system
+      e2e:
+        description: Run the browser tests against the whole system
+        type: boolean
+        default: true
+    secrets:
+      dispatch-token:
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-fund --no-audit
+      - run: npm test
+      - run: npm run build
+
+  e2e:
+    needs: build
+    if: inputs.e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      # The checkouts sit side by side, as on a developer's machine: the tests find ../atm-system
+      ATM_WEB_TAG: ci
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ${{ github.event.repository.name }}
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.system-repository }}
+          path: ${{ inputs.system-repository }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: This commit's image
+        run: docker build -t "ghcr.io/${GITHUB_REPOSITORY,,}:ci" "${{ github.event.repository.name }}"
+      - name: The system
+        run: docker compose -f "${{ inputs.system-repository }}/docker-compose.yml" up --wait
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: ${{ github.event.repository.name }}/.nvmrc
+          cache: npm
+          cache-dependency-path: ${{ github.event.repository.name }}/package-lock.json
+      - name: Browser tests
+        working-directory: ${{ github.event.repository.name }}
+        env:
+          PW_CHANNEL: chromium
+          SYSTEM_DIR: ${{ github.workspace }}/${{ inputs.system-repository }}
+        run: |
+          npm ci --no-fund --no-audit
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - if: always()
+        name: System logs
+        run: docker compose -f "${{ inputs.system-repository }}/docker-compose.yml" logs --no-color > system.log
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: |
+            system.log
+            ${{ github.event.repository.name }}/playwright-report/
+            ${{ github.event.repository.name }}/test-results/
+          if-no-files-found: ignore
+      - if: always()
+        run: docker compose -f "${{ inputs.system-repository }}/docker-compose.yml" down -v
+
+  image:
+    needs: [build, e2e]
+    # e2e may be switched off; it must not have failed
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.e2e.result != 'failure'
+      && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=sha
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+
+  dispatch:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Tell the system test
+        env:
+          GH_TOKEN: ${{ secrets.dispatch-token }}
+          TARGET: ${{ github.repository_owner }}/${{ inputs.system-repository }}
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::No dispatch token: the nightly system test will use this image"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="${GITHUB_REF_NAME#v}"; else tag="sha-${GITHUB_SHA::7}"; fi
+          gh api "repos/$TARGET/dispatches" -f event_type=image-published \
+            -f "client_payload[repository]=$REPOSITORY" -f "client_payload[tag]=$tag"

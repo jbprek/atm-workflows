@@ -1,0 +1,55 @@
+# Publishes the repository's Markdown docs to its wiki. The docs in git stay the source: the wiki is overwritten.
+#   <home>        becomes Home
+#   docs/*.md     become pages named after the file (docs/README.md is skipped when it is the home)
+# Links between these files are rewritten to wiki links; _Sidebar lists the pages.
+# The wiki must have been created once, by saving its first page in the web interface.
+name: Wiki
+
+on:
+  workflow_call:
+    inputs:
+      home:
+        description: The file that becomes the wiki's home page
+        type: string
+        default: docs/README.md
+
+permissions: {}
+
+jobs:
+  wiki:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+      - name: Clone the wiki
+        id: clone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git clone -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The wiki doesn't exist yet: save its first page once in the web interface"
+          fi
+      - uses: actions/checkout@v5
+        if: steps.clone.outputs.ready
+        with:
+          repository: jbprek/atm-workflows
+          ref: v1
+          path: workflows
+          sparse-checkout: scripts
+      - name: Write the pages
+        if: steps.clone.outputs.ready
+        run: python3 workflows/scripts/wiki_pages.py repo "${{ inputs.home }}" wiki
+      - name: Push
+        if: steps.clone.outputs.ready
+        working-directory: wiki
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "The wiki is up to date"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Docs from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}"
+          git push -q
